@@ -1,9 +1,7 @@
 import os
-import sys
 
 _NBR_CACHE = {}
-_UNK_TRANS = str.maketrans("?012345678", "1000000000")
-_BIT_IDX = {1 << i: i for i in range(145)}
+_UNK_TRANS = bytes.maketrans(b"?012345678", b"1000000000")
 
 
 def _get_nbrs(rows, cols):
@@ -11,260 +9,280 @@ def _get_nbrs(rows, cols):
     nbrs = _NBR_CACHE.get(key)
     if nbrs is not None:
         return nbrs
-    res = [0] * (rows * cols)
-    for r in range(rows):
-        r0 = r - 1 if r > 0 else 0
-        r1 = r + 1 if r + 1 < rows else rows - 1
+    n = rows * cols
+    full = (1 << n) - 1
+    cm = [3 << (cols - 2)] + [7 << (cols - 2 - c) for c in range(1, cols - 1)] + [3]
+    tri = [(m << (2 * cols)) | (m << cols) | m for m in cm]
+    res = [0] * n
+    bit = 1 << (n - 1)
+    for r in range(rows - 1):
+        sh = (rows - 2 - r) * cols
         base = r * cols
         for c in range(cols):
-            c0 = c - 1 if c > 0 else 0
-            c1 = c + 1 if c + 1 < cols else cols - 1
-            row_bits = ((1 << (c1 - c0 + 1)) - 1) << c0
-            nm = 0
-            for nr in range(r0, r1 + 1):
-                nm |= row_bits << (nr * cols)
-            idx = base + c
-            res[idx] = nm ^ (1 << idx)
+            res[base + c] = ((tri[c] << sh) & full) ^ bit
+            bit >>= 1
+    base = (rows - 1) * cols
+    for c in range(cols):
+        res[base + c] = (tri[c] >> cols) ^ bit
+        bit >>= 1
     nbrs = tuple(res)
     _NBR_CACHE[key] = nbrs
     return nbrs
 
 
-def solve_board(rows, cols, total_mines, grid):
-    n = rows * cols
-    s = "".join(grid)
-    unk_mask = int(s.translate(_UNK_TRANS)[::-1], 2)
+def _conv(a, b, cap):
+    out = 0
+    while b:
+        lsb = b & -b
+        out |= (a << (lsb.bit_length() - 1)) & cap
+        b ^= lsb
+    return out
 
-    if unk_mask == 0:
+
+def solve_board(rows, cols, total_mines, grid):
+    raw = b"".join(grid)
+    unk_mask = int(raw.translate(_UNK_TRANS), 2)
+    if not unk_mask:
         return 0, 0
-    if total_mines == 0:
+    if not total_mines:
         return 0, unk_mask.bit_count()
     unk_total = unk_mask.bit_count()
     if total_mines == unk_total:
         return unk_total, 0
 
     nbrs = _get_nbrs(rows, cols)
-    zero_nbrs = 0
-    raw_digits = []
-    for idx, ch in enumerate(s):
-        if ch != '?':
-            if ch == '0':
-                zero_nbrs |= nbrs[idx]
-            else:
-                raw_digits.append((nbrs[idx], ord(ch) - 48))
-
-    sure_mines = 0
-    sure_safe = 0
+    sure_mines = sure_safe = 0
     m_rem = total_mines
 
-    # Immediately settle all neighbors of revealed '0' cells
-    if zero_nbrs:
-        forced_safe = unk_mask & zero_nbrs
-        if forced_safe:
-            sure_safe += forced_safe.bit_count()
-            unk_mask ^= forced_safe
+    # Stage 0: settle '0' neighbors via C bytes.find, then build constraints
+    z = raw.find(48)
+    if z != -1:
+        zn = 0
+        while z != -1:
+            zn |= nbrs[z]
+            z = raw.find(48, z + 1)
+        fs = unk_mask & zn
+        if fs:
+            sure_safe += fs.bit_count()
+            unk_mask ^= fs
+            if m_rem == unk_mask.bit_count():
+                return sure_mines + m_rem, sure_safe
 
-    # Build deduplicated active constraints: mask -> target
     cons = {}
-    for nm, d in raw_digits:
-        cm = nm & unk_mask
-        if cm:
-            cons[cm] = d
+    for ch, nm in zip(raw, nbrs):
+        if ch < 57 and ch > 48:
+            cm = nm & unk_mask
+            if cm:
+                cons[cm] = ch - 48
 
-    # Stage 1: Iterative single-constraint + flat-list bidirectional pairwise deduction
-    bit_idx = _BIT_IDX
-    changed = True
-    while changed and cons:
-        changed = False
-        new_mines = 0
-        new_safe = 0
+    # Stage 1: chained single-constraint propagation + 1-pass pairwise + cascade
+    masks = []
+    targets = []
+    new_m = new_s = 0
+    for cm, t in cons.items():
+        if t == 0:
+            new_s |= cm
+        elif t == cm.bit_count():
+            new_m |= cm
+        else:
+            masks.append(cm)
+            targets.append(t)
 
-        for cm, t in cons.items():
-            if t == 0:
-                new_safe |= cm
-            elif t == cm.bit_count():
-                new_mines |= cm
-
-        if new_mines or new_safe:
-            changed = True
-            if new_mines:
-                mcnt = new_mines.bit_count()
-                sure_mines += mcnt
-                m_rem -= mcnt
-                unk_mask ^= new_mines
-            if new_safe:
-                sure_safe += new_safe.bit_count()
-                unk_mask ^= new_safe
+    pair_done = False
+    while True:
+        did_single = False
+        while new_m or new_s:
+            did_single = True
+            if new_m:
+                mc = new_m.bit_count()
+                sure_mines += mc
+                m_rem -= mc
+                unk_mask ^= new_m
+            if new_s:
+                sure_safe += new_s.bit_count()
+                unk_mask ^= new_s
             if m_rem == 0:
                 return sure_mines, sure_safe + unk_mask.bit_count()
-            rem_u = unk_mask.bit_count()
-            if m_rem == rem_u:
-                return sure_mines + rem_u, sure_safe
-            nxt_cons = {}
-            for cm, t in cons.items():
-                if new_mines:
-                    hit = cm & new_mines
-                    if hit:
-                        t -= hit.bit_count()
-                ncm = cm & unk_mask
-                if ncm:
-                    nxt_cons[ncm] = t
-            cons = nxt_cons
-            continue
+            ru = unk_mask.bit_count()
+            if m_rem == ru:
+                return sure_mines + ru, sure_safe
+            touched = new_m | new_s
+            nxt_m = nxt_s = 0
+            nm_l = []
+            nt_l = []
+            nm_a = nm_l.append
+            nt_a = nt_l.append
+            for cm, t in zip(masks, targets):
+                if cm & touched:
+                    if new_m:
+                        hit = cm & new_m
+                        if hit:
+                            t -= hit.bit_count()
+                    cm &= unk_mask
+                    if not cm:
+                        continue
+                    if t == 0:
+                        nxt_s |= cm
+                        continue
+                    if t == cm.bit_count():
+                        nxt_m |= cm
+                        continue
+                nm_a(cm)
+                nt_a(t)
+            masks, targets = nm_l, nt_l
+            new_m, new_s = nxt_m, nxt_s
 
-        num_c = len(cons)
-        if num_c == 1:
-            (cm, t), = cons.items()
-            unk_mask ^= cm
-            m_rem -= t
-            cons = {}
+        if did_single:
+            cons = dict(zip(masks, targets))
+            masks = list(cons)
+            targets = list(cons.values())
+        num_c = len(masks)
+        if num_c <= 1:
+            if num_c == 1:
+                unk_mask ^= masks[0]
+                m_rem -= targets[0]
+            masks = []
             break
+        if pair_done:
+            break
+        pair_done = True
 
-        # Flat-list bidirectional pairwise subset and overlap deduction (no sort!)
-        masks = list(cons.keys())
-        targets = list(cons.values())
+        cnts = [m.bit_count() for m in masks]
+        suff_u = [0] * num_c
+        u = 0
+        for i in range(num_c - 1, -1, -1):
+            suff_u[i] = u
+            u |= masks[i]
+
         updated = False
         for i in range(num_c):
             mA = masks[i]
-            if not mA:
+            if not mA or not (mA & suff_u[i]):
                 continue
             tA = targets[i]
+            cA = cnts[i]
+            loA = mA & -mA
             for j in range(i + 1, num_c):
                 mB = masks[j]
-                inter = mA & mB
-                if not inter:
+                if not (inter := mA & mB):
+                    if suff_u[j] < loA:
+                        break
                     continue
                 tB = targets[j]
                 if inter == mA:
-                    diff_m = mB ^ mA
-                    diff_t = tB - tA
-                    if diff_t == 0:
-                        new_safe |= diff_m
+                    dm = mB ^ mA
+                    dt = tB - tA
+                    dc = cnts[j] - cA
+                    if dt == 0:
+                        new_s |= dm
                         masks[j] = 0
-                    elif diff_t == diff_m.bit_count():
-                        new_mines |= diff_m
+                    elif dt == dc:
+                        new_m |= dm
                         masks[j] = 0
                     else:
-                        masks[j] = diff_m
-                        targets[j] = diff_t
+                        masks[j] = dm
+                        targets[j] = dt
+                        cnts[j] = dc
                     updated = True
                 elif inter == mB:
-                    diff_m = mA ^ mB
-                    diff_t = tA - tB
-                    if diff_t == 0:
-                        new_safe |= diff_m
+                    dm = mA ^ mB
+                    dt = tA - tB
+                    dc = cA - cnts[j]
+                    if dt == 0:
+                        new_s |= dm
                         masks[i] = 0
                         updated = True
                         break
-                    elif diff_t == diff_m.bit_count():
-                        new_mines |= diff_m
+                    elif dt == dc:
+                        new_m |= dm
                         masks[i] = 0
                         updated = True
                         break
                     else:
-                        mA = diff_m
-                        tA = diff_t
+                        mA = dm
+                        tA = dt
+                        cA = dc
+                        loA = mA & -mA
                         masks[i] = mA
                         targets[i] = tA
+                        cnts[i] = cA
                         updated = True
                 elif tA != tB:
                     diff = tA - tB
                     if diff > 0:
-                        a_only = mA ^ inter
-                        if diff == a_only.bit_count():
-                            new_mines |= a_only
-                            new_safe |= mB ^ inter
+                        ao = mA ^ inter
+                        if diff == ao.bit_count():
+                            new_m |= ao
+                            new_s |= mB ^ inter
                             updated = True
                     else:
-                        b_only = mB ^ inter
-                        if -diff == b_only.bit_count():
-                            new_mines |= b_only
-                            new_safe |= mA ^ inter
+                        bo = mB ^ inter
+                        if -diff == bo.bit_count():
+                            new_m |= bo
+                            new_s |= mA ^ inter
                             updated = True
+        if not updated:
+            break
+        cons = {cm: t for cm, t in zip(masks, targets) if cm}
+        masks = list(cons)
+        targets = list(cons.values())
 
-        if updated:
-            changed = True
-            if new_mines:
-                mcnt = new_mines.bit_count()
-                sure_mines += mcnt
-                m_rem -= mcnt
-                unk_mask ^= new_mines
-            if new_safe:
-                sure_safe += new_safe.bit_count()
-                unk_mask ^= new_safe
+    if not masks:
+        outside = unk_mask.bit_count()
+        if outside:
             if m_rem == 0:
-                return sure_mines, sure_safe + unk_mask.bit_count()
-            rem_u = unk_mask.bit_count()
-            if m_rem == rem_u:
-                return sure_mines + rem_u, sure_safe
-            nxt_cons = {}
-            for ci in range(num_c):
-                cm = masks[ci]
-                if not cm:
-                    continue
-                t = targets[ci]
-                if new_mines:
-                    hit = cm & new_mines
-                    if hit:
-                        t -= hit.bit_count()
-                ncm = cm & unk_mask
-                if ncm:
-                    nxt_cons[ncm] = t
-            cons = nxt_cons
+                sure_safe += outside
+            elif m_rem == outside:
+                sure_mines += outside
+        return sure_mines, sure_safe
 
-    # Stage 2: Bitmask Partition Refinement Twin Merging + Single-Twin Elimination
-    blocks = None
-    all_active = 0
+    # Stage 2: active-cell signature twin grouping + private variable elimination
+    num_cons = len(masks)
+    sigs = [0] * (rows * cols + 1)
+    act_cells = []
+    ac_app = act_cells.append
+    for ci, m in enumerate(masks):
+        bit = 1 << ci
+        while m:
+            lsb = m & -m
+            bl = lsb.bit_length()
+            prev = sigs[bl]
+            if not prev:
+                ac_app(bl)
+            sigs[bl] = prev | bit
+            m ^= lsb
 
-    while cons:
-        num_cons = len(cons)
-        if num_cons == 1:
-            (cm, t), = cons.items()
-            unk_mask ^= cm
-            m_rem -= t
-            cons = {}
-            break
+    outside_count = unk_mask.bit_count() - len(act_cells)
+    sig_w = {}
+    sw_get = sig_w.get
+    for bl in act_cells:
+        s = sigs[bl]
+        sig_w[s] = sw_get(s, 0) + 1
 
-        c_masks = list(cons.keys())
-        c_targets = list(cons.values())
-        all_active = 0
-        for cm in c_masks:
-            all_active |= cm
+    priv_w = [0] * num_cons
+    shared_ws = []
+    c_to_vars = [[] for _ in range(num_cons)]
+    v_to_cs = []
+    for sig, w in sig_w.items():
+        if (sig & (sig - 1)) == 0:
+            priv_w[sig.bit_length() - 1] = w
+        else:
+            v = len(shared_ws)
+            shared_ws.append(w)
+            vcs = []
+            sv = sig
+            while sv:
+                lsb = sv & -sv
+                ci = lsb.bit_length() - 1
+                c_to_vars[ci].append(v)
+                vcs.append(ci)
+                sv ^= lsb
+            v_to_cs.append(vcs)
 
-        blocks = [(all_active, 0)]
-        for ci in range(num_cons):
-            cm = c_masks[ci]
-            bit = 1 << ci
-            nxt_blocks = []
-            app = nxt_blocks.append
-            for bm, sig in blocks:
-                hit = bm & cm
-                if not hit:
-                    app((bm, sig))
-                elif hit == bm:
-                    app((bm, sig | bit))
-                else:
-                    app((hit, sig | bit))
-                    app((bm ^ hit, sig))
-            blocks = nxt_blocks
-
-        block_set = {bm for bm, _ in blocks}
-        elim_mask = 0
-        elim_vals = []
-        seen_twin = set()
-        for ci in range(num_cons):
-            cm = c_masks[ci]
-            if cm in block_set and cm not in seen_twin:
-                seen_twin.add(cm)
-                w = cm.bit_count()
-                elim_mask |= cm
-                elim_vals.append((cm, c_targets[ci], w))
-
-        if not elim_vals:
-            break
-
-        unk_mask ^= elim_mask
-        for tmask, t, w in elim_vals:
+    for ci in range(num_cons):
+        if not c_to_vars[ci]:
+            w = priv_w[ci]
+            t = targets[ci]
             if t == 0:
                 sure_safe += w
             elif t == w:
@@ -272,421 +290,208 @@ def solve_board(rows, cols, total_mines, grid):
                 m_rem -= w
             else:
                 m_rem -= t
+            priv_w[ci] = 0
 
-        nxt_cons = {}
-        for ci in range(num_cons):
-            cm = c_masks[ci]
-            ncm = cm & unk_mask
-            if ncm:
-                t = c_targets[ci]
-                if cm & elim_mask:
-                    for tmask, val, _ in elim_vals:
-                        if cm & tmask:
-                            t -= val
-                nxt_cons[ncm] = t
-        cons = nxt_cons
-
-        # Single-constraint cleanup after elimination
-        while cons:
-            new_mines = 0
-            new_safe = 0
-            for cm, t in cons.items():
-                if t == 0:
-                    new_safe |= cm
-                elif t == cm.bit_count():
-                    new_mines |= cm
-            if not new_mines and not new_safe:
-                break
-            if new_mines:
-                mcnt = new_mines.bit_count()
-                sure_mines += mcnt
-                m_rem -= mcnt
-                unk_mask ^= new_mines
-            if new_safe:
-                sure_safe += new_safe.bit_count()
-                unk_mask ^= new_safe
-            nxt_cons = {}
-            for cm, t in cons.items():
-                if new_mines:
-                    hit = cm & new_mines
-                    if hit:
-                        t -= hit.bit_count()
-                ncm = cm & unk_mask
-                if ncm:
-                    nxt_cons[ncm] = t
-            cons = nxt_cons
-
-    if not cons:
-        outside_count = unk_mask.bit_count()
-        if outside_count > 0:
+    num_vars = len(shared_ws)
+    if num_vars == 0:
+        if outside_count:
             if m_rem == 0:
                 sure_safe += outside_count
             elif m_rem == outside_count:
                 sure_mines += outside_count
         return sure_mines, sure_safe
 
-    outside_count = (unk_mask & ~all_active).bit_count()
-
-    # Reuse blocks and c_targets directly from Stage 2!
-    num_vars = len(blocks)
-    var_ws = [bm.bit_count() for bm, _ in blocks]
-
-    c_to_vars = [[] for _ in range(num_cons)]
-    v_to_cs = [[] for _ in range(num_vars)]
-    for v in range(num_vars):
-        sv = blocks[v][1]
-        vcs = v_to_cs[v]
-        while sv:
-            lsb = sv & -sv
-            ci = bit_idx[lsb]
-            c_to_vars[ci].append(v)
-            vcs.append(ci)
-            sv ^= lsb
-
-    # Stage 3: Connected components of twin variables & constraints
+    # Stage 3 + 4: BFS components + compact SWAR Bit-Parallel Frontier DP
     vis_v = [False] * num_vars
-    vis_c = [False] * num_cons
-    components = []
-    for v in range(num_vars):
-        if vis_v[v]:
+    c_local = [-1] * num_cons
+    m_cap_mask = (1 << (m_rem + 1)) - 1
+    comp_data = []
+    comp_mine_masks = []
+
+    for seed in range(num_vars):
+        if vis_v[seed]:
             continue
-        comp_v = []
+        comp_v = [seed]
+        vis_v[seed] = True
         comp_c = []
-        stack = [v]
-        vis_v[v] = True
-        while stack:
-            cv = stack.pop()
-            comp_v.append(cv)
+        head = 0
+        while head < len(comp_v):
+            cv = comp_v[head]
+            head += 1
             for ci in v_to_cs[cv]:
-                if not vis_c[ci]:
-                    vis_c[ci] = True
+                if c_local[ci] == -1:
+                    c_local[ci] = len(comp_c)
                     comp_c.append(ci)
                     for nv in c_to_vars[ci]:
                         if not vis_v[nv]:
                             vis_v[nv] = True
-                            stack.append(nv)
-        components.append((comp_v, comp_c))
+                            comp_v.append(nv)
 
-    m_cap_mask = (1 << (m_rem + 1)) - 1
-
-    # Stage 4: Closed-form mc==2 fast path + Fast Min-Frontier Forward Bitmask DP
-    comp_dp_data = []
-    comp_mine_masks = []
-
-    for comp_v, comp_c in components:
         k = len(comp_v)
         mc = len(comp_c)
+        if k == 1:
+            w0 = shared_ws[comp_v[0]]
+            lo = 0
+            hi = w0
+            tot_t = 0
+            for ci in comp_c:
+                t = targets[ci]
+                pw = priv_w[ci]
+                tot_t += t
+                if t < hi:
+                    hi = t
+                if t - pw > lo:
+                    lo = t - pw
+            cm_mask = 0
+            coeff = 1 - mc
+            for val in range(lo, hi + 1):
+                mk = tot_t + coeff * val
+                if 0 <= mk <= m_rem:
+                    cm_mask |= 1 << mk
+            comp_mine_masks.append(cm_mask)
+            comp_data.append((0, w0, lo, hi, tot_t, coeff, comp_c))
+            continue
 
-        # O(1) closed-form fast path for 2-constraint, 3-twin-variable components
-        if mc == 2 and k == 3:
-            c0, c1 = comp_c[0], comp_c[1]
-            t0, t1 = c_targets[c0], c_targets[c1]
-            w0 = w1 = w2 = 0
-            valid_shape = True
-            for v in comp_v:
-                vcs = v_to_cs[v]
-                if len(vcs) == 2:
-                    w1 = var_ws[v]
-                elif vcs[0] == c0:
-                    w0 = var_ws[v]
-                elif vcs[0] == c1:
-                    w2 = var_ws[v]
-                else:
-                    valid_shape = False
-                    break
-            if valid_shape and w0 and w1 and w2:
-                lo1 = 0
-                a = t0 - w0
-                if a > lo1:
-                    lo1 = a
-                a = t1 - w2
-                if a > lo1:
-                    lo1 = a
-                a = t0 + t1 - m_rem
-                if a > lo1:
-                    lo1 = a
-                hi1 = w1
-                if t0 < hi1:
-                    hi1 = t0
-                if t1 < hi1:
-                    hi1 = t1
-                cm_mask = ((1 << (hi1 - lo1 + 1)) - 1) << (t0 + t1 - hi1) if lo1 <= hi1 else 0
-                comp_mine_masks.append(cm_mask)
-                comp_dp_data.append((0, t0, t1, w0, w1, w2))
-                continue
-
-        c_local = {ci: idx for idx, ci in enumerate(comp_c)}
-        loc_v_cs = [None] * k
-        loc_v_deg = [0] * k
-        loc_c_vars = [[] for _ in range(mc)]
-        loc_c_cap = [0] * mc
-        loc_c_vmask = [0] * mc
-        loc_c_target = [c_targets[ci] for ci in comp_c]
-        loc_ws = [var_ws[v] for v in comp_v]
-        comp_total_cells = 0
-
-        for vi in range(k):
-            w = loc_ws[vi]
-            comp_total_cells += w
-            vbit = 1 << vi
-            lcs = [c_local[ci] for ci in v_to_cs[comp_v[vi]]]
-            loc_v_cs[vi] = lcs
-            loc_v_deg[vi] = len(lcs)
-            for lc in lcs:
-                loc_c_vars[lc].append(vi)
-                loc_c_cap[lc] += w
-                loc_c_vmask[lc] |= vbit
-
-        if k <= 4 or mc <= 3:
-            order = list(range(k))
-        else:
-            unplaced = (1 << k) - 1
-            c_rem_vars = [len(vs) for vs in loc_c_vars]
-            open_deg = [0] * k
-            close_deg = [0] * k
-            c_opened = [False] * mc
-            cand_mask = 0
-            order = [0] * k
-
-            best_start = 0
-            best_sc = 1 << 30
-            for vi in range(k):
-                cdeg_sum = 0
-                for lc in loc_v_cs[vi]:
-                    cdeg_sum += c_rem_vars[lc]
-                sc = (loc_v_deg[vi] << 16) + (cdeg_sum << 6) + loc_ws[vi]
-                if sc < best_sc:
-                    best_sc = sc
-                    best_start = vi
-
-            cur_v = best_start
-            for step in range(k):
-                order[step] = cur_v
-                unplaced ^= 1 << cur_v
-                for lc in loc_v_cs[cur_v]:
-                    rem = c_rem_vars[lc] - 1
-                    c_rem_vars[lc] = rem
-                    if rem > 0:
-                        if not c_opened[lc]:
-                            c_opened[lc] = True
-                            cand_mask |= loc_c_vmask[lc]
-                            for u in loc_c_vars[lc]:
-                                open_deg[u] += 1
-                        if rem == 1:
-                            last_bit = loc_c_vmask[lc] & unplaced
-                            close_deg[bit_idx[last_bit]] += 1
-
-                if not unplaced:
-                    break
-
-                cand = cand_mask & unplaced
-                if not cand:
-                    cand = unplaced
-
-                best_v = -1
-                best_score = 1 << 30
-                tmp = cand
-                while tmp:
-                    lsb = tmp & -tmp
-                    vi = bit_idx[lsb]
-                    tmp ^= lsb
-                    od = open_deg[vi]
-                    cd = close_deg[vi]
-                    delta = loc_v_deg[vi] - od - cd
-                    sc = (delta << 16) - (cd << 8) - (od << 4) + loc_ws[vi]
-                    if sc < best_score:
-                        best_score = sc
-                        best_v = vi
-                        if delta < 0 and od == loc_v_deg[vi]:
-                            break
-                cur_v = best_v
-
-        # Compute first[lc] and last[lc]
+        loc_ws = [shared_ws[v] for v in comp_v]
+        loc_v_cs = [[c_local[ci] for ci in v_to_cs[v]] for v in comp_v]
+        loc_c_target = [targets[ci] for ci in comp_c]
+        loc_priv = [priv_w[ci] for ci in comp_c]
         first = [k] * mc
         last = [-1] * mc
+        rem_cap = loc_priv[:]
         for step in range(k):
-            for lc in loc_v_cs[order[step]]:
+            w = loc_ws[step]
+            for lc in loc_v_cs[step]:
                 if step < first[lc]:
                     first[lc] = step
                 if step > last[lc]:
                     last[lc] = step
+                rem_cap[lc] += w
 
-        # Interval graph slot coloring
-        c_by_start = sorted(range(mc), key=first.__getitem__)
         slot_end = []
         c_shift = [0] * mc
-        for lc in c_by_start:
+        for lc in range(mc):
             f_step = first[lc]
             l_step = last[lc]
-            assigned = -1
+            if f_step == l_step:
+                c_shift[lc] = -1
+                continue
             for si in range(len(slot_end)):
                 if slot_end[si] < f_step:
-                    assigned = si
                     slot_end[si] = l_step
+                    c_shift[lc] = si * 4
                     break
-            if assigned == -1:
-                assigned = len(slot_end)
+            else:
+                c_shift[lc] = len(slot_end) * 4
                 slot_end.append(l_step)
-            c_shift[lc] = assigned * 4
 
-        # Build per-layer transition descriptors
-        rem_cap = loc_c_cap[:]
-        layers = [None] * k
-        order_ws = [loc_ws[order[step]] for step in range(k)]
+        cur_dp = {0: 1}
+        all_edges = [None] * k
+        step_privs = [None] * k
+        fwd = [cur_dp]
+
         for step in range(k):
-            vi = order[step]
-            w = loc_ws[vi]
+            w = loc_ws[step]
             lo_init = 0
             hi_init = w
-            base_add = 0
-            val_sub = 0
-            existing = []
-
-            for lc in loc_v_cs[vi]:
+            base_add = val_sub = ex_sub = ex_mask = cap_pack = clear_mask = 0
+            close_priv = []
+            single_priv = []
+            sp_sum = 0
+            forced_sh = -1
+            for lc in loc_v_cs[step]:
                 rem_cap[lc] -= w
                 cap_after = rem_cap[lc]
                 sh = c_shift[lc]
+                pw = loc_priv[lc]
                 if first[lc] == step:
                     t = loc_c_target[lc]
                     if t < hi_init:
                         hi_init = t
-                    need_v = t - cap_after
-                    if need_v > lo_init:
-                        lo_init = need_v
+                    nv = t - cap_after
+                    if nv > lo_init:
+                        lo_init = nv
                     if last[lc] > step:
                         base_add += t << sh
                         val_sub += 1 << sh
+                    elif pw:
+                        single_priv.append((t, pw))
+                        sp_sum += t
                 else:
-                    existing.append((sh, cap_after))
-                    val_sub += 1 << sh
+                    bsh = 1 << sh
+                    ex_sub += bsh
+                    ex_mask |= 15 << sh
+                    if last[lc] == step:
+                        if pw == 0:
+                            forced_sh = sh
+                            val_sub += bsh
+                        else:
+                            cap_pack |= pw << sh
+                            clear_mask |= 15 << sh
+                            close_priv.append((sh, pw))
+                    else:
+                        cap_pack |= cap_after << sh
+                        val_sub += bsh
 
-            layers[step] = (lo_init, hi_init, base_add, val_sub, tuple(existing))
-
-        # Forward DP pass (fast paths for w==1, small existing, and no m_cap_mask when comp_total_cells <= m_rem)
-        fwd = [None] * (k + 1)
-        cur_dp = {0: 1}
-        fwd[0] = cur_dp
-        need_cap = comp_total_cells > m_rem
-
-        for step in range(k):
-            lo_init, hi_init, base_add, val_sub, existing = layers[step]
-            w_i = order_ws[step]
+            G = ex_sub << 3
+            cap_g = cap_pack | G
+            keep_mask = ~clear_mask
+            n_ps = len(close_priv) + len(single_priv)
+            coeff_m = 1 - n_ps
+            step_privs[step] = (close_priv, single_priv)
             nxt_dp = {}
             nxt_get = nxt_dp.get
-            nex = len(existing)
+            edges = []
+            e_app = edges.append
 
-            if w_i == 1 and not need_cap:
-                if nex == 0:
-                    if lo_init <= hi_init:
-                        for state, fmask in cur_dp.items():
-                            base_s = state + base_add
-                            if lo_init == 0:
-                                nxt_dp[base_s] = nxt_get(base_s, 0) | fmask
-                            if hi_init == 1:
-                                ns = base_s - val_sub
-                                nxt_dp[ns] = nxt_get(ns, 0) | (fmask << 1)
-                elif nex == 1:
-                    sh0, cap0 = existing[0]
-                    for state, fmask in cur_dp.items():
-                        rem0 = (state >> sh0) & 15
-                        lo = lo_init
-                        hi = hi_init
-                        if rem0 < hi:
-                            hi = rem0
-                        nv = rem0 - cap0
-                        if nv > lo:
-                            lo = nv
-                        if lo <= hi:
-                            base_s = state + base_add
-                            if lo == 0:
-                                nxt_dp[base_s] = nxt_get(base_s, 0) | fmask
-                            if hi == 1:
-                                ns = base_s - val_sub
-                                nxt_dp[ns] = nxt_get(ns, 0) | (fmask << 1)
-                elif nex == 2:
-                    (sh0, cap0), (sh1, cap1) = existing
-                    for state, fmask in cur_dp.items():
-                        lo = lo_init
-                        hi = hi_init
-                        rem0 = (state >> sh0) & 15
-                        if rem0 < hi:
-                            hi = rem0
-                        nv = rem0 - cap0
-                        if nv > lo:
-                            lo = nv
-                        rem1 = (state >> sh1) & 15
-                        if rem1 < hi:
-                            hi = rem1
-                        nv = rem1 - cap1
-                        if nv > lo:
-                            lo = nv
-                        if lo <= hi:
-                            base_s = state + base_add
-                            if lo == 0:
-                                nxt_dp[base_s] = nxt_get(base_s, 0) | fmask
-                            if hi == 1:
-                                ns = base_s - val_sub
-                                nxt_dp[ns] = nxt_get(ns, 0) | (fmask << 1)
-                else:
-                    for state, fmask in cur_dp.items():
-                        lo = lo_init
-                        hi = hi_init
-                        for sh, cap_after in existing:
-                            rem = (state >> sh) & 15
-                            if rem < hi:
-                                hi = rem
-                            nv = rem - cap_after
-                            if nv > lo:
-                                lo = nv
-                        if lo <= hi:
-                            base_s = state + base_add
-                            if lo == 0:
-                                nxt_dp[base_s] = nxt_get(base_s, 0) | fmask
-                            if hi == 1:
-                                ns = base_s - val_sub
-                                nxt_dp[ns] = nxt_get(ns, 0) | (fmask << 1)
-            elif not need_cap:
+            if forced_sh >= 0:
                 for state, fmask in cur_dp.items():
-                    lo = lo_init
-                    hi = hi_init
-                    for sh, cap_after in existing:
-                        rem = (state >> sh) & 15
-                        if rem < hi:
-                            hi = rem
-                        nv = rem - cap_after
-                        if nv > lo:
-                            lo = nv
-                    if lo <= hi:
-                        base_s = state + base_add
-                        for val in range(lo, hi + 1):
-                            ns = base_s - val * val_sub
-                            nxt_dp[ns] = nxt_get(ns, 0) | (fmask << val)
+                    val = (state >> forced_sh) & 15
+                    if lo_init <= val <= hi_init:
+                        rem = (state & ex_mask) - val * ex_sub
+                        if not (rem & G) and ((cap_g - rem) & G) == G:
+                            if n_ps:
+                                cp_sum = sp_sum
+                                for sh, _ in close_priv:
+                                    cp_sum += (state >> sh) & 15
+                                add_m = cp_sum + coeff_m * val
+                                ns = (state & keep_mask) + base_add - val * val_sub
+                            else:
+                                add_m = val
+                                ns = state + base_add - val * val_sub
+                            nxt_dp[ns] = nxt_get(ns, 0) | (fmask << add_m)
+                            e_app((state, ns, val, add_m))
             else:
+                vals = range(lo_init, hi_init + 1)
                 for state, fmask in cur_dp.items():
-                    lo = lo_init
-                    hi = hi_init
-                    for sh, cap_after in existing:
-                        rem = (state >> sh) & 15
-                        if rem < hi:
-                            hi = rem
-                        nv = rem - cap_after
-                        if nv > lo:
-                            lo = nv
-                    if lo <= hi:
+                    if n_ps:
+                        cp_sum = sp_sum
+                        for sh, _ in close_priv:
+                            cp_sum += (state >> sh) & 15
+                        base_s = (state & keep_mask) + base_add
+                    else:
                         base_s = state + base_add
-                        for val in range(lo, hi + 1):
-                            shifted = (fmask << val) & m_cap_mask
-                            if shifted:
-                                ns = base_s - val * val_sub
-                                nxt_dp[ns] = nxt_get(ns, 0) | shifted
-
+                    st_ex = state & ex_mask
+                    for val in vals:
+                        if ex_sub:
+                            rem = st_ex - val * ex_sub
+                            if rem & G:
+                                break
+                            if ((cap_g - rem) & G) != G:
+                                continue
+                        add_m = (cp_sum + coeff_m * val) if n_ps else val
+                        ns = base_s - val * val_sub
+                        nxt_dp[ns] = nxt_get(ns, 0) | (fmask << add_m)
+                        e_app((state, ns, val, add_m))
             cur_dp = nxt_dp
-            fwd[step + 1] = cur_dp
+            fwd.append(cur_dp)
+            all_edges[step] = edges
 
-        comp_mine_masks.append(cur_dp.get(0, 0))
-        comp_dp_data.append((k, order_ws, layers, fwd))
+        raw_bm = cur_dp.get(0, 0)
+        comp_mine_masks.append(raw_bm & m_cap_mask)
+        comp_data.append((1, k, loc_ws, step_privs, all_edges, fwd, raw_bm))
 
-    # Stage 5: Global M combination across components + unconstrained outside cells
+    # Stage 5: Global M combination + O(1) bitwise outside-cell settlement
     num_comp = len(comp_mine_masks)
     if num_comp == 1:
         all_comp_bm = comp_mine_masks[0]
@@ -694,283 +499,168 @@ def solve_board(rows, cols, total_mines, grid):
     else:
         pref = [1] * (num_comp + 1)
         for i in range(num_comp):
-            bm = comp_mine_masks[i]
-            p = pref[i]
-            nxt = 0
-            while bm:
-                lsb = bm & -bm
-                nxt |= (p << (lsb.bit_length() - 1)) & m_cap_mask
-                bm ^= lsb
-            pref[i + 1] = nxt
-
+            pref[i + 1] = _conv(pref[i], comp_mine_masks[i], m_cap_mask)
         suff = [1] * (num_comp + 1)
         for i in range(num_comp - 1, -1, -1):
-            bm = comp_mine_masks[i]
-            s_bm = suff[i + 1]
-            nxt = 0
-            while bm:
-                lsb = bm & -bm
-                nxt |= (s_bm << (lsb.bit_length() - 1)) & m_cap_mask
-                bm ^= lsb
-            suff[i] = nxt
-
+            suff[i] = _conv(suff[i + 1], comp_mine_masks[i], m_cap_mask)
         all_comp_bm = pref[num_comp]
-        others = [0] * num_comp
-        for i in range(num_comp):
-            p = pref[i]
-            s_bm = suff[i + 1]
-            oth = 0
-            while p:
-                lsb = p & -p
-                oth |= (s_bm << (lsb.bit_length() - 1)) & m_cap_mask
-                p ^= lsb
-            others[i] = oth
+        others = [_conv(pref[i], suff[i + 1], m_cap_mask) for i in range(num_comp)]
 
-    # Resolve outside cells
-    if outside_count > 0:
-        out_can_mine = False
-        out_can_safe = False
-        hi_u = outside_count if outside_count < m_rem else m_rem
-        for u in range(hi_u + 1):
-            if (all_comp_bm >> (m_rem - u)) & 1:
-                if u > 0:
-                    out_can_mine = True
-                if u < outside_count:
-                    out_can_safe = True
-                if out_can_mine and out_can_safe:
-                    break
-        if out_can_mine and not out_can_safe:
+    if outside_count:
+        lo_m = m_rem - outside_count
+        out_m = m_rem > 0 and bool(
+            (all_comp_bm >> (lo_m if lo_m > 0 else 0))
+            & ((1 << (m_rem if m_rem < outside_count else outside_count)) - 1)
+        )
+        lo_s = lo_m + 1
+        out_s = bool(
+            (all_comp_bm >> (lo_s if lo_s > 0 else 0))
+            & ((1 << (m_rem + 1 if m_rem + 1 < outside_count else outside_count)) - 1)
+        )
+        if out_m and not out_s:
             sure_mines += outside_count
-        elif out_can_safe and not out_can_mine:
+        elif out_s and not out_m:
             sure_safe += outside_count
 
-    # Stage 6: Backward DP pass per component with exact globally allowed mine counts
+    # Stage 6: Compact edge-recorded backward pass with hoisted unres fast path
     for idx in range(num_comp):
         other = others[idx]
-        if outside_count == 0:
-            # allowed mk iff (other >> (m_rem - mk)) & 1
-            allowed = 0
-            bm = comp_mine_masks[idx]
-            while bm:
-                lsb = bm & -bm
-                mk = lsb.bit_length() - 1
-                bm ^= lsb
-                rem_other = m_rem - mk
-                if rem_other >= 0 and ((other >> rem_other) & 1):
-                    allowed |= lsb
-        else:
-            allowed = 0
-            bm = comp_mine_masks[idx]
-            while bm:
-                lsb = bm & -bm
-                mk = lsb.bit_length() - 1
-                bm ^= lsb
-                hi = m_rem - mk
-                if hi < 0:
-                    continue
-                lo = hi - outside_count
-                if lo < 0:
-                    lo = 0
-                if (other >> lo) & ((1 << (hi - lo + 1)) - 1):
-                    allowed |= lsb
+        bm = comp_mine_masks[idx]
+        allowed = 0
+        while bm:
+            lsb = bm & -bm
+            mk = lsb.bit_length() - 1
+            bm ^= lsb
+            hi = m_rem - mk
+            if hi < 0:
+                continue
+            lo = hi - outside_count
+            if lo < 0:
+                lo = 0
+            if (other >> lo) & ((1 << (hi - lo + 1)) - 1):
+                allowed |= lsb
 
-        dp_entry = comp_dp_data[idx]
-        if dp_entry[0] == 0:
-            # O(1) closed-form resolution for 2-constraint, 3-twin-variable component
-            _, t0, t1, w0, w1, w2 = dp_entry
-            if allowed:
-                min_mk = (allowed & -allowed).bit_length() - 1
-                max_mk = allowed.bit_length() - 1
-                tot_t = t0 + t1
-                min_x1 = tot_t - max_mk
-                max_x1 = tot_t - min_mk
-                # v1
-                if min_x1 == w1:
-                    sure_mines += w1
-                elif max_x1 == 0:
-                    sure_safe += w1
-                # v0: x0 = t0 - x1
-                if t0 - max_x1 == w0:
+        entry = comp_data[idx]
+        if entry[0] == 0:
+            _, w0, lo, hi, tot_t, coeff, comp_c = entry
+            min_v = w0 + 1
+            max_v = -1
+            for val in range(lo, hi + 1):
+                mk = tot_t + coeff * val
+                if 0 <= mk <= m_rem and ((allowed >> mk) & 1):
+                    if val < min_v:
+                        min_v = val
+                    if val > max_v:
+                        max_v = val
+            if min_v <= max_v:
+                if min_v == w0:
                     sure_mines += w0
-                elif t0 - min_x1 == 0:
+                elif max_v == 0:
                     sure_safe += w0
-                # v2: x2 = t1 - x1
-                if t1 - max_x1 == w2:
-                    sure_mines += w2
-                elif t1 - min_x1 == 0:
-                    sure_safe += w2
+                for ci in comp_c:
+                    pw = priv_w[ci]
+                    if pw:
+                        t = targets[ci]
+                        if t - max_v == pw:
+                            sure_mines += pw
+                        elif t - min_v == 0:
+                            sure_safe += pw
             continue
 
-        k, order_ws, layers, fwd = dp_entry
-        need_next = {0: allowed}
+        _, k, loc_ws, step_privs, all_edges, fwd, raw_bm = entry
+        unres = (allowed == raw_bm)
+        live = {0} if unres else {0: allowed}
         for step in range(k - 1, -1, -1):
-            lo_init, hi_init, base_add, val_sub, existing = layers[step]
-            w_i = order_ws[step]
-            can_mine = False
-            can_safe = False
-            need_cur = {}
-            need_get = need_next.get
-            cur_dp = fwd[step]
-            nex = len(existing)
-
-            if w_i == 1:
-                if nex == 0:
-                    if lo_init <= hi_init:
-                        for state, fmask in cur_dp.items():
-                            base_s = state + base_add
-                            acc = 0
-                            if lo_init == 0:
-                                nm = need_get(base_s)
-                                if nm:
-                                    vp = fmask & nm
-                                    if vp:
-                                        acc |= vp
-                                        can_safe = True
-                            if hi_init == 1:
-                                nm = need_get(base_s - val_sub)
-                                if nm:
-                                    vp = fmask & (nm >> 1)
-                                    if vp:
-                                        acc |= vp
-                                        can_mine = True
-                            if acc and step > 0:
-                                need_cur[state] = acc
-                elif nex == 1:
-                    sh0, cap0 = existing[0]
-                    for state, fmask in cur_dp.items():
-                        rem0 = (state >> sh0) & 15
-                        lo = lo_init
-                        hi = hi_init
-                        if rem0 < hi:
-                            hi = rem0
-                        nv = rem0 - cap0
-                        if nv > lo:
-                            lo = nv
-                        if lo <= hi:
-                            base_s = state + base_add
-                            acc = 0
-                            if lo == 0:
-                                nm = need_get(base_s)
-                                if nm:
-                                    vp = fmask & nm
-                                    if vp:
-                                        acc |= vp
-                                        can_safe = True
-                            if hi == 1:
-                                nm = need_get(base_s - val_sub)
-                                if nm:
-                                    vp = fmask & (nm >> 1)
-                                    if vp:
-                                        acc |= vp
-                                        can_mine = True
-                            if acc and step > 0:
-                                need_cur[state] = acc
-                elif nex == 2:
-                    (sh0, cap0), (sh1, cap1) = existing
-                    for state, fmask in cur_dp.items():
-                        lo = lo_init
-                        hi = hi_init
-                        rem0 = (state >> sh0) & 15
-                        if rem0 < hi:
-                            hi = rem0
-                        nv = rem0 - cap0
-                        if nv > lo:
-                            lo = nv
-                        rem1 = (state >> sh1) & 15
-                        if rem1 < hi:
-                            hi = rem1
-                        nv = rem1 - cap1
-                        if nv > lo:
-                            lo = nv
-                        if lo <= hi:
-                            base_s = state + base_add
-                            acc = 0
-                            if lo == 0:
-                                nm = need_get(base_s)
-                                if nm:
-                                    vp = fmask & nm
-                                    if vp:
-                                        acc |= vp
-                                        can_safe = True
-                            if hi == 1:
-                                nm = need_get(base_s - val_sub)
-                                if nm:
-                                    vp = fmask & (nm >> 1)
-                                    if vp:
-                                        acc |= vp
-                                        can_mine = True
-                            if acc and step > 0:
-                                need_cur[state] = acc
+            w_i = loc_ws[step]
+            close_priv, single_priv = step_privs[step]
+            min_v = w_i + 1
+            max_v = -1
+            if unres:
+                nxt_live = set()
+                nl_add = nxt_live.add
+                if not close_priv:
+                    for state, ns, val, _ in all_edges[step]:
+                        if ns in live:
+                            if step:
+                                nl_add(state)
+                            if val < min_v:
+                                min_v = val
+                            if val > max_v:
+                                max_v = val
                 else:
-                    for state, fmask in cur_dp.items():
-                        lo = lo_init
-                        hi = hi_init
-                        for sh, cap_after in existing:
-                            rem = (state >> sh) & 15
-                            if rem < hi:
-                                hi = rem
-                            nv = rem - cap_after
-                            if nv > lo:
-                                lo = nv
-                        if lo <= hi:
-                            base_s = state + base_add
-                            acc = 0
-                            if lo == 0:
-                                nm = need_get(base_s)
-                                if nm:
-                                    vp = fmask & nm
-                                    if vp:
-                                        acc |= vp
-                                        can_safe = True
-                            if hi == 1:
-                                nm = need_get(base_s - val_sub)
-                                if nm:
-                                    vp = fmask & (nm >> 1)
-                                    if vp:
-                                        acc |= vp
-                                        can_mine = True
-                            if acc and step > 0:
-                                need_cur[state] = acc
+                    cp_m = cp_s = 0
+                    for state, ns, val, _ in all_edges[step]:
+                        if ns in live:
+                            if step:
+                                nl_add(state)
+                            if val < min_v:
+                                min_v = val
+                            if val > max_v:
+                                max_v = val
+                            b = 1
+                            for sh, pw in close_priv:
+                                pv = ((state >> sh) & 15) - val
+                                if pv:
+                                    cp_m |= b
+                                if pv < pw:
+                                    cp_s |= b
+                                b <<= 1
             else:
-                for state, fmask in cur_dp.items():
-                    lo = lo_init
-                    hi = hi_init
-                    for sh, cap_after in existing:
-                        rem = (state >> sh) & 15
-                        if rem < hi:
-                            hi = rem
-                        nv = rem - cap_after
-                        if nv > lo:
-                            lo = nv
-                    if lo <= hi:
-                        base_s = state + base_add
-                        acc = 0
-                        for val in range(lo, hi + 1):
-                            nm = need_get(base_s - val * val_sub)
-                            if nm:
-                                vp = fmask & (nm >> val)
-                                if vp:
-                                    acc |= vp
-                                    if val > 0:
-                                        can_mine = True
-                                    if val < w_i:
-                                        can_safe = True
-                        if acc and step > 0:
-                            need_cur[state] = acc
-
-            if can_mine and not can_safe:
-                sure_mines += w_i
-            elif can_safe and not can_mine:
-                sure_safe += w_i
-            need_next = need_cur
+                nxt_live = {}
+                nl_get = nxt_live.get
+                l_get = live.get
+                f_cur = fwd[step]
+                cp_m = cp_s = 0
+                for state, ns, val, add_m in all_edges[step]:
+                    nm = l_get(ns)
+                    if not nm:
+                        continue
+                    vp = f_cur[state] & (nm >> add_m)
+                    if not vp:
+                        continue
+                    if step:
+                        nxt_live[state] = nl_get(state, 0) | vp
+                    if val < min_v:
+                        min_v = val
+                    if val > max_v:
+                        max_v = val
+                    if close_priv:
+                        b = 1
+                        for sh, pw in close_priv:
+                            pv = ((state >> sh) & 15) - val
+                            if pv:
+                                cp_m |= b
+                            if pv < pw:
+                                cp_s |= b
+                            b <<= 1
+            if min_v <= max_v:
+                if min_v == w_i:
+                    sure_mines += w_i
+                elif max_v == 0:
+                    sure_safe += w_i
+                if single_priv:
+                    for t, pw in single_priv:
+                        if t - max_v == pw:
+                            sure_mines += pw
+                        elif t - min_v == 0:
+                            sure_safe += pw
+                if close_priv:
+                    b = 1
+                    for _, pw in close_priv:
+                        if (cp_m & b) and not (cp_s & b):
+                            sure_mines += pw
+                        elif (cp_s & b) and not (cp_m & b):
+                            sure_safe += pw
+                        b <<= 1
+            live = nxt_live
 
     return sure_mines, sure_safe
 
 
-def solve_text(text):
-    tokens = text.split()
+def solve_bytes(data):
+    tokens = data.split()
     if not tokens:
-        return ""
+        return b""
     t = int(tokens[0])
     pos = 1
     out = []
@@ -979,38 +669,42 @@ def solve_text(text):
         c = int(tokens[pos + 1])
         m = int(tokens[pos + 2])
         pos += 3
-        grid = tokens[pos:pos + r]
+        sm, ss = solve_board(r, c, m, tokens[pos:pos + r])
         pos += r
-        sm, ss = solve_board(r, c, m, grid)
         out.append(f"{sm} {ss}")
-    return "\n".join(out) + "\n"
+    return ("\n".join(out) + "\n").encode()
 
 
 def main():
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    if os.path.isdir(in_dir):
-        entries = sorted(os.listdir(in_dir))
-        in_file = None
-        for name in entries:
-            if name.endswith(".in"):
-                in_file = name
-                break
-        if in_file is None and entries:
-            in_file = entries[0]
-        if in_file is None:
+    try:
+        entries = os.listdir(in_dir)
+    except OSError:
+        import sys
+        sys.stdout.buffer.write(solve_bytes(sys.stdin.buffer.read()))
+        return
+    in_file = None
+    for name in entries:
+        if name.endswith(".in") and (in_file is None or name < in_file):
+            in_file = name
+    if in_file is None:
+        if not entries:
             return
-        stem = in_file[:-3] if in_file.endswith(".in") else in_file
-        with open(os.path.join(in_dir, in_file), "r", encoding="utf-8") as f:
-            text = f.read()
-        result = solve_text(text)
+        in_file = min(entries)
+    stem = in_file[:-3] if in_file.endswith(".in") else in_file
+    with open(in_dir + "/" + in_file, "rb") as f:
+        data = f.read()
+    res = solve_bytes(data)
+    out_path = out_dir + "/" + stem + ".out"
+    try:
+        with open(out_path, "wb") as f:
+            f.write(res)
+    except FileNotFoundError:
         os.makedirs(out_dir, exist_ok=True)
-        with open(os.path.join(out_dir, stem + ".out"), "w", encoding="utf-8") as f:
-            f.write(result)
-    else:
-        text = sys.stdin.read()
-        result = solve_text(text)
-        sys.stdout.write(result)
+        with open(out_path, "wb") as f:
+            f.write(res)
+    os._exit(0)
 
 
 if __name__ == "__main__":
